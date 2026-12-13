@@ -1,0 +1,162 @@
+# ============================================================================
+# 패도(PADO) — GitHub Actions 1클릭 통합 자동 배포 파이프라인
+# 파일 위치: .github/workflows/pado_cicd_autopilot.yml
+#
+# [작동 방식]
+#   - main 브랜치에 Push 또는 PR Merge 시 자동 실행 (수동 1클릭 실행도 지원)
+#   - 1) JS 문법 자동 검증 게이트 (node --check) -> 오류 시 배포 원천 차단
+#   - 2) supabase/migrations/*.sql -> Supabase 프로덕션 DB 자동 마이그레이션
+#   - 3) supabase/functions/hotl-telegram-webhook -> Edge Function 자동 배포 (--no-verify-jwt)
+#   - 4) 프론트엔드 -> Cloudflare Pages(almightykingdom) 자동 배포
+#   - 5) 완료/실패 결과를 @AlmightyKingdomBot 텔레그램으로 자동 브리핑
+# ============================================================================
+
+name: PADO HOTL Autopilot Deploy (DB + Edge + Cloudflare)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      deploy_db:
+        description: 'Supabase DB 마이그레이션 실행'
+        type: boolean
+        default: true
+      deploy_edge:
+        description: 'Supabase Edge Function 배포'
+        type: boolean
+        default: false
+      deploy_frontend:
+        description: 'Cloudflare Pages 프론트엔드 배포'
+        type: boolean
+        default: true
+
+concurrency:
+  group: pado-prod-deploy
+  cancel-in-progress: false
+
+env:
+  SUPABASE_PROJECT_REF: pbwshkdexligccspdbzu
+  CF_PAGES_PROJECT: almightykingdom
+
+jobs:
+  # --------------------------------------------------------------------------
+  # 1. Governance 안전 게이트: 배포 전 핵심 JS 문법 자동 검증
+  # --------------------------------------------------------------------------
+  syntax-guard:
+    name: 🛡️ JS Syntax Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Check core JS syntax
+        run: |
+          for f in hotl_console.js mentor_telemetry.js pado_audio.js collection_museum.js sw.js; do
+            if [ -f "$f" ]; then
+              echo "Checking $f..."
+              node --check "$f"
+            fi
+          done
+
+  # --------------------------------------------------------------------------
+  # 2. Supabase DB 마이그레이션 & Edge Function 자동 배포
+  # --------------------------------------------------------------------------
+  deploy-supabase:
+    name: 🗄️ Supabase DB & Edge Auto-Deploy
+    needs: syntax-guard
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'push' || inputs.deploy_db || inputs.deploy_edge }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Link Supabase Project
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+        run: |
+          supabase link --project-ref "$SUPABASE_PROJECT_REF" --password "$SUPABASE_DB_PASSWORD"
+
+      - name: Push SQL Migrations (Zero Copy-Paste)
+        if: ${{ (github.event_name == 'push' || inputs.deploy_db) && hashFiles('supabase/migrations/*.sql') != '' }}
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+        run: |
+          supabase db push --include-all
+
+      - name: Deploy HOTL Telegram Webhook Edge Function
+        if: ${{ (github.event_name == 'push' || inputs.deploy_edge) && hashFiles('supabase/functions/hotl-telegram-webhook/index.ts') != '' }}
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          supabase functions deploy hotl-telegram-webhook --no-verify-jwt --project-ref "$SUPABASE_PROJECT_REF"
+
+  # --------------------------------------------------------------------------
+  # 3. Cloudflare Pages 프론트엔드 자동 배포 (ZIP 수동 업로드 완전 제거)
+  # --------------------------------------------------------------------------
+  deploy-frontend:
+    name: 🌐 Cloudflare Pages Auto-Deploy
+    needs: syntax-guard
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'push' || inputs.deploy_frontend }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stage clean web root (exclude .git / supabase / workflows)
+        run: |
+          mkdir -p _cf_dist
+          rsync -av \
+            --exclude='.git' \
+            --exclude='.github' \
+            --exclude='supabase' \
+            --exclude='_cf_dist' \
+            --exclude='*.zip' \
+            --exclude='*.sql' \
+            ./ _cf_dist/
+
+      - name: Deploy to Cloudflare Pages
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy _cf_dist --project-name=${{ env.CF_PAGES_PROJECT }} --branch=main
+
+  # --------------------------------------------------------------------------
+  # 4. Human-on-the-Loop 배포 완료 텔레그램 자동 보고
+  # --------------------------------------------------------------------------
+  notify-telegram:
+    name: 📣 Telegram Deploy Report
+    needs: [ deploy-supabase, deploy-frontend ]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send Deploy Summary to @AlmightyKingdomBot
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.ADMIN_TELEGRAM_CHAT_ID }}
+          DB_RES: ${{ needs.deploy-supabase.result }}
+          FE_RES: ${{ needs.deploy-frontend.result }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          if [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT" ]; then
+            echo "Telegram secrets not set; skipping notification."
+            exit 0
+          fi
+          ICON="✅"
+          if [ "$DB_RES" = "failure" ] || [ "$FE_RES" = "failure" ]; then
+            ICON="🚨"
+          fi
+          TEXT="${ICON} [패도 CI/CD 자동 배포 보고]
+          • DB/Edge: ${DB_RES}
+          • 프론트(CF Pages): ${FE_RES}
+          • 커밋: ${COMMIT_MSG:-수동 1클릭 실행}
+          • 라이브: https://almightykingdom.pages.dev"
+          curl -sS -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+            -H "Content-Type: application/json" \
+            -d "$(jq -nc --arg c "$TG_CHAT" --arg t "$TEXT" '{chat_id: $c, text: $t}')" > /dev/null
